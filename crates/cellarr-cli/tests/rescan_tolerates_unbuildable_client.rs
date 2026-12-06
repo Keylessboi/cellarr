@@ -1,5 +1,4 @@
-//! A download client that cannot be built (an unsupported plugin kind such as
-//! `applemusicarrdownloadclient`) must not stop a library rescan: the rescan never
+//! A download client that cannot be built (an unsupported kind) must not stop a library rescan: the rescan never
 //! grabs, so it resolves its environment with an unavailable stand-in client. The
 //! acquisition path keeps reporting the build error.
 
@@ -38,8 +37,8 @@ async fn seed(db: &Database) -> ContentRef {
         .upsert_download_client(&DownloadClientConfig {
             tags: Vec::new(),
             id: DownloadClientId::new(),
-            name: "Apple Music".into(),
-            kind: "applemusicarrdownloadclient".into(),
+            name: "Unsupported".into(),
+            kind: "nonsense-kind".into(),
             protocol: Protocol::Usenet,
             enabled: true,
             priority: 1,

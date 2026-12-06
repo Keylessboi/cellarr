@@ -19,10 +19,9 @@
 use async_trait::async_trait;
 use cellarr_core::{DownloadClient, DownloadClientConfig, DownloadStatus, GrabRequest, Protocol};
 use cellarr_download::{
-    AppleMusicClient, AppleMusicSettings, BlackholeClient, BlackholeSettings, DelugeClient,
-    DelugeSettings, DownloadError, NzbgetClient, NzbgetSettings, QbittorrentClient,
-    QbittorrentSettings, RtorrentClient, RtorrentSettings, SabnzbdClient, SabnzbdSettings,
-    SlskdClient, SlskdSettings, TransmissionClient, TransmissionSettings,
+    BlackholeClient, BlackholeSettings, DelugeClient, DelugeSettings, DownloadError, NzbgetClient,
+    NzbgetSettings, QbittorrentClient, QbittorrentSettings, RtorrentClient, RtorrentSettings,
+    SabnzbdClient, SabnzbdSettings, TransmissionClient, TransmissionSettings,
 };
 
 /// A failure building a download client from its persisted configuration.
@@ -55,12 +54,6 @@ pub enum DownloadClientFactoryError {
 pub enum ConfiguredDownloadClient {
     /// qBittorrent (torrent, WebUI v2).
     Qbittorrent(QbittorrentClient),
-    /// A WASM plugin download client.
-    #[cfg(feature = "plugins")]
-    Plugin(cellarr_plugins::PluginDownloadClient),
-    /// A native Lidarr plugin download client, hosted by the sidecar.
-    #[cfg(feature = "plugins")]
-    Sidecar(cellarr_plugins::sidecar::SidecarDownloadClient),
     /// Transmission (torrent, RPC).
     Transmission(TransmissionClient),
     /// Deluge (torrent, JSON-RPC WebUI).
@@ -73,10 +66,6 @@ pub enum ConfiguredDownloadClient {
     Nzbget(NzbgetClient),
     /// Blackhole / watch-folder (universal).
     Blackhole(BlackholeClient),
-    /// Soulseek through slskd's own HTTP API (native; no sidecar).
-    Slskd(SlskdClient),
-    /// Apple Music: catalogue lookups natively, audio through the decryptor service.
-    AppleMusic(AppleMusicClient),
     /// Several eligible clients, in priority order; each release is handed to
     /// the one that fits it (see [`choose_client`]).
     Routed(Box<RoutedClients>),
@@ -91,9 +80,6 @@ pub enum ConfiguredDownloadClient {
 pub struct ClientTraits {
     /// The protocol the client is configured for.
     pub protocol: Protocol,
-    /// `Some(protocol as the sidecar names it)` for a sidecar-hosted plugin
-    /// client (empty when unknown), `None` for a native client.
-    pub sidecar_wire: Option<String>,
 }
 
 /// What decides which client a release goes to.
@@ -101,50 +87,18 @@ pub struct ClientTraits {
 pub struct ReleaseTraits {
     /// The release's protocol as cellarr models it.
     pub protocol: Protocol,
-    /// `None` for a release from an ordinary indexer; `Some(protocol as the
-    /// sidecar names it)` (empty when unknown) for one only the sidecar can fetch.
-    pub sidecar_wire: Option<String>,
 }
 
-fn is_standard_wire(w: &str) -> bool {
-    w.eq_ignore_ascii_case("torrent") || w.eq_ignore_ascii_case("usenet")
-}
-
-/// Pick the client for one release from `clients`, given in priority order.
-///
-/// A release in a plugin's own protocol goes to a sidecar client of that
-/// protocol; a release only the sidecar can fetch goes to any sidecar client; an
-/// ordinary release goes to the first client whose protocol matches (a sidecar
-/// client in a non-standard protocol never takes one). When nothing fits, the
+/// Pick the client for one release from `clients`, given in priority order: the
+/// first client whose protocol matches the release's. When nothing fits, the
 /// highest-priority client is the fallback, so a single-client setup behaves as
 /// before. `None` only for an empty list.
 #[must_use]
 pub fn choose_client(clients: &[ClientTraits], release: &ReleaseTraits) -> Option<usize> {
-    let first = |f: &dyn Fn(&ClientTraits) -> bool| clients.iter().position(f);
-    let by_wire = |c: &ClientTraits, w: &str| {
-        c.sidecar_wire
-            .as_deref()
-            .is_some_and(|cw| cw.eq_ignore_ascii_case(w))
-    };
-    let standard_fit = |c: &ClientTraits| match c.sidecar_wire.as_deref() {
-        Some(w) if is_standard_wire(w) => {
-            let p = if w.eq_ignore_ascii_case("usenet") {
-                Protocol::Usenet
-            } else {
-                Protocol::Torrent
-            };
-            p == release.protocol
-        }
-        Some(w) if w.is_empty() => c.protocol == release.protocol,
-        Some(_) => false,
-        None => c.protocol == release.protocol,
-    };
-    let fit = match release.sidecar_wire.as_deref() {
-        Some(w) if !w.is_empty() && !is_standard_wire(w) => first(&|c| by_wire(c, w)),
-        Some(w) if w.is_empty() => first(&|c| c.sidecar_wire.is_some()),
-        _ => first(&standard_fit),
-    };
-    fit.or(if clients.is_empty() { None } else { Some(0) })
+    clients
+        .iter()
+        .position(|c| c.protocol == release.protocol)
+        .or(if clients.is_empty() { None } else { Some(0) })
 }
 
 /// Clients tried per release by [`choose_client`]; `status`/`remove` ask them in
@@ -158,33 +112,10 @@ impl RoutedClients {
         let traits: Vec<ClientTraits> = self.clients.iter().map(|(t, _)| t.clone()).collect();
         let want = ReleaseTraits {
             protocol: release.protocol,
-            sidecar_wire: release_sidecar_wire(release),
         };
         let i = choose_client(&traits, &want).unwrap_or(0);
         &self.clients[i].1
     }
-}
-
-/// A Soulseek release (a `slskd:` link) routes by its own protocol name, the same
-/// way a plugin protocol does, so only a Soulseek client takes it.
-#[cfg(feature = "plugins")]
-fn release_sidecar_wire(release: &cellarr_core::Release) -> Option<String> {
-    if cellarr_download::slskd::is_slskd_url(&release.download_url) {
-        return Some(cellarr_download::slskd::SOULSEEK_PROTOCOL.to_string());
-    }
-    if cellarr_download::applemusic::is_apple_url(&release.download_url) {
-        return Some(cellarr_download::applemusic::APPLE_PROTOCOL.to_string());
-    }
-    cellarr_plugins::sidecar::global().and_then(|s| s.release_wire_protocol(release))
-}
-
-#[cfg(not(feature = "plugins"))]
-fn release_sidecar_wire(release: &cellarr_core::Release) -> Option<String> {
-    if cellarr_download::applemusic::is_apple_url(&release.download_url) {
-        return Some(cellarr_download::applemusic::APPLE_PROTOCOL.to_string());
-    }
-    cellarr_download::slskd::is_slskd_url(&release.download_url)
-        .then(|| cellarr_download::slskd::SOULSEEK_PROTOCOL.to_string())
 }
 
 impl ConfiguredDownloadClient {
@@ -233,28 +164,8 @@ impl ConfiguredDownloadClient {
     }
 
     fn traits(&self, config: &DownloadClientConfig) -> ClientTraits {
-        if matches!(self, Self::Slskd(_)) {
-            return ClientTraits {
-                protocol: config.protocol,
-                sidecar_wire: Some(cellarr_download::slskd::SOULSEEK_PROTOCOL.to_string()),
-            };
-        }
-        if matches!(self, Self::AppleMusic(_)) {
-            return ClientTraits {
-                protocol: config.protocol,
-                sidecar_wire: Some(cellarr_download::applemusic::APPLE_PROTOCOL.to_string()),
-            };
-        }
-        #[cfg(feature = "plugins")]
-        if let Self::Sidecar(c) = self {
-            return ClientTraits {
-                protocol: config.protocol,
-                sidecar_wire: Some(c.wire_protocol().unwrap_or_default()),
-            };
-        }
         ClientTraits {
             protocol: config.protocol,
-            sidecar_wire: None,
         }
     }
 
@@ -317,64 +228,6 @@ impl ConfiguredDownloadClient {
                     settings,
                     category,
                     config.protocol,
-                )))
-            }
-            // Native Soulseek, when the row names slskd's URL and key. A row the
-            // native client cannot be built from (or one that says `native: false`)
-            // falls through to the Tubifarry plugin in the sidecar below.
-            other
-                if cellarr_download::slskd::is_slskd_kind(other)
-                    && SlskdSettings::from_json(&config.settings).is_ok() =>
-            {
-                let settings =
-                    SlskdSettings::from_json(&config.settings).map_err(&misconfigured)?;
-                Ok(Self::Slskd(SlskdClient::new(name, settings)))
-            }
-            // Native Apple Music, when the row names a developer token, a
-            // Music-User-Token and the decryptor's URL. Anything less (or
-            // `native: false`) falls through to the AppleMusicarr plugin.
-            other
-                if cellarr_download::applemusic::is_apple_kind(other)
-                    && AppleMusicSettings::from_json_client(&config.settings).is_ok() =>
-            {
-                let settings = AppleMusicSettings::from_json_client(&config.settings)
-                    .map_err(&misconfigured)?;
-                Ok(Self::AppleMusic(AppleMusicClient::new(name, settings)))
-            }
-            #[cfg(feature = "plugins")]
-            other
-                if cellarr_plugins::sidecar::global().is_some()
-                    && cellarr_plugins::catalog::find(other).is_some_and(|e| {
-                        e.runtime == "dotnet"
-                            && e.kind == cellarr_plugins::catalog::EntryKind::DownloadClient
-                    }) =>
-            {
-                let entry = cellarr_plugins::catalog::find(other).expect("checked above");
-                let sidecar = cellarr_plugins::sidecar::global().expect("checked above");
-                Ok(Self::Sidecar(
-                    cellarr_plugins::sidecar::SidecarDownloadClient::new(
-                        sidecar,
-                        entry.name,
-                        config.settings.clone(),
-                        format!("cellarr:{}", config.id),
-                        name,
-                    ),
-                ))
-            }
-            #[cfg(feature = "plugins")]
-            other
-                if cellarr_plugins::registry::global()
-                    .get(other)
-                    .is_some_and(|p| p.kind() == cellarr_plugins::PluginKind::DownloadClient) =>
-            {
-                let plugin = cellarr_plugins::registry::global()
-                    .get(other)
-                    .expect("checked above");
-                Ok(Self::Plugin(cellarr_plugins::PluginDownloadClient::new(
-                    plugin,
-                    config.settings.clone(),
-                    category,
-                    name,
                 )))
             }
             other => Err(DownloadClientFactoryError::UnsupportedKind {
@@ -444,14 +297,8 @@ impl DownloadClient for ConfiguredDownloadClient {
             Self::Sabnzbd(c) => <SabnzbdClient as DownloadClient>::name(c),
             Self::Nzbget(c) => <NzbgetClient as DownloadClient>::name(c),
             Self::Blackhole(c) => <BlackholeClient as DownloadClient>::name(c),
-            Self::Slskd(c) => <SlskdClient as DownloadClient>::name(c),
-            Self::AppleMusic(c) => <AppleMusicClient as DownloadClient>::name(c),
             Self::Routed(r) => r.clients[0].1.name(),
             Self::Unavailable(_) => "unavailable",
-            #[cfg(feature = "plugins")]
-            Self::Plugin(c) => DownloadClient::name(c),
-            #[cfg(feature = "plugins")]
-            Self::Sidecar(c) => DownloadClient::name(c),
         }
     }
 
@@ -468,18 +315,8 @@ impl DownloadClient for ConfiguredDownloadClient {
             Self::Sabnzbd(c) => DownloadClient::add(c, grab).await,
             Self::Nzbget(c) => DownloadClient::add(c, grab).await,
             Self::Blackhole(c) => DownloadClient::add(c, grab).await,
-            Self::Slskd(c) => DownloadClient::add(c, grab).await,
-            Self::AppleMusic(c) => DownloadClient::add(c, grab).await,
             Self::Routed(r) => Box::pin(DownloadClient::add(r.pick(&grab.release), grab)).await,
             Self::Unavailable(why) => Err(DownloadError::Config(why.clone())),
-            #[cfg(feature = "plugins")]
-            Self::Plugin(c) => DownloadClient::add(c, grab)
-                .await
-                .map_err(|e| DownloadError::Api(format!("plugin: {e}"))),
-            #[cfg(feature = "plugins")]
-            Self::Sidecar(c) => DownloadClient::add(c, grab)
-                .await
-                .map_err(|e| DownloadError::Api(format!("lidarr sidecar: {e}"))),
         }
     }
 
@@ -492,8 +329,6 @@ impl DownloadClient for ConfiguredDownloadClient {
             Self::Sabnzbd(c) => DownloadClient::status(c, download_id).await,
             Self::Nzbget(c) => DownloadClient::status(c, download_id).await,
             Self::Blackhole(c) => DownloadClient::status(c, download_id).await,
-            Self::Slskd(c) => DownloadClient::status(c, download_id).await,
-            Self::AppleMusic(c) => DownloadClient::status(c, download_id).await,
             Self::Routed(r) => {
                 let mut missing = None;
                 for (_, c) in &r.clients {
@@ -505,14 +340,6 @@ impl DownloadClient for ConfiguredDownloadClient {
                 Err(DownloadError::NotFound(missing.unwrap_or_default()))
             }
             Self::Unavailable(why) => Err(DownloadError::Config(why.clone())),
-            #[cfg(feature = "plugins")]
-            Self::Plugin(c) => DownloadClient::status(c, download_id)
-                .await
-                .map_err(|e| DownloadError::Api(format!("plugin: {e}"))),
-            #[cfg(feature = "plugins")]
-            Self::Sidecar(c) => DownloadClient::status(c, download_id)
-                .await
-                .map_err(|e| DownloadError::Api(format!("lidarr sidecar: {e}"))),
         }
     }
 
@@ -525,8 +352,6 @@ impl DownloadClient for ConfiguredDownloadClient {
             Self::Sabnzbd(c) => DownloadClient::remove(c, download_id, delete_data).await,
             Self::Nzbget(c) => DownloadClient::remove(c, download_id, delete_data).await,
             Self::Blackhole(c) => DownloadClient::remove(c, download_id, delete_data).await,
-            Self::Slskd(c) => DownloadClient::remove(c, download_id, delete_data).await,
-            Self::AppleMusic(c) => DownloadClient::remove(c, download_id, delete_data).await,
             Self::Routed(r) => {
                 let mut missing = None;
                 for (_, c) in &r.clients {
@@ -538,14 +363,6 @@ impl DownloadClient for ConfiguredDownloadClient {
                 Err(DownloadError::NotFound(missing.unwrap_or_default()))
             }
             Self::Unavailable(why) => Err(DownloadError::Config(why.clone())),
-            #[cfg(feature = "plugins")]
-            Self::Plugin(c) => DownloadClient::remove(c, download_id, delete_data)
-                .await
-                .map_err(|e| DownloadError::Api(format!("plugin: {e}"))),
-            #[cfg(feature = "plugins")]
-            Self::Sidecar(c) => DownloadClient::remove(c, download_id, delete_data)
-                .await
-                .map_err(|e| DownloadError::Api(format!("lidarr sidecar: {e}"))),
         }
     }
 }
@@ -687,7 +504,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_unbuildable_clients_give_an_unavailable_stand_in() {
-        let bad = config("applemusicarrdownloadclient", json!({}));
+        let bad = config("nonsense-kind", json!({}));
         let c = ConfiguredDownloadClient::routed_or_unavailable(&[bad]);
         assert!(matches!(c, ConfiguredDownloadClient::Unavailable(_)));
         assert!(DownloadClient::status(&c, "x").await.is_err());
@@ -695,7 +512,7 @@ mod tests {
 
     #[test]
     fn an_unbuildable_client_is_skipped_beside_a_good_one() {
-        let bad = config("applemusicarrdownloadclient", json!({}));
+        let bad = config("nonsense-kind", json!({}));
         let good = config(
             "blackhole",
             json!({"watch_folder": "/tmp/w", "completed_folder": "/tmp/c"}),
@@ -715,226 +532,24 @@ mod tests {
     }
 
     fn native(p: Protocol) -> ClientTraits {
-        ClientTraits {
-            protocol: p,
-            sidecar_wire: None,
-        }
+        ClientTraits { protocol: p }
     }
-    fn plugin(w: &str) -> ClientTraits {
-        ClientTraits {
-            protocol: Protocol::Torrent,
-            sidecar_wire: Some(w.to_string()),
-        }
-    }
-    fn rel(p: Protocol, w: Option<&str>) -> ReleaseTraits {
-        ReleaseTraits {
-            protocol: p,
-            sidecar_wire: w.map(str::to_string),
-        }
+    fn rel(p: Protocol) -> ReleaseTraits {
+        ReleaseTraits { protocol: p }
     }
 
     #[test]
     fn a_usenet_release_skips_a_higher_priority_torrent_client() {
         let c = [native(Protocol::Torrent), native(Protocol::Usenet)];
-        assert_eq!(choose_client(&c, &rel(Protocol::Usenet, None)), Some(1));
-        assert_eq!(choose_client(&c, &rel(Protocol::Torrent, None)), Some(0));
-    }
-
-    #[test]
-    fn a_slskd_row_with_url_and_key_builds_the_native_client() {
-        let c = ConfiguredDownloadClient::from_config(&config(
-            "slskd",
-            json!({"baseUrl": "http://slskd:5030", "apiKey": "k"}),
-        ))
-        .unwrap();
-        assert!(matches!(c, ConfiguredDownloadClient::Slskd(_)));
-        let t = c.traits(&config("slskd", json!({})));
-        assert_eq!(t.sidecar_wire.as_deref(), Some("SoulseekDownloadProtocol"));
-    }
-
-    #[test]
-    fn a_tubifarry_class_name_row_builds_the_native_client() {
-        let c = ConfiguredDownloadClient::from_config(&config(
-            "slskdclient",
-            json!({"baseUrl": "http://slskd:5030", "apiKey": "k"}),
-        ))
-        .unwrap();
-        assert!(matches!(c, ConfiguredDownloadClient::Slskd(_)));
-    }
-
-    #[test]
-    fn a_slskd_row_without_a_key_or_asking_for_the_plugin_is_not_native() {
-        for settings in [
-            json!({"baseUrl": "http://slskd:5030"}),
-            json!({"baseUrl": "http://slskd:5030", "apiKey": "k", "native": false}),
-        ] {
-            // No sidecar in this process: it is unsupported, i.e. it took the
-            // plugin path rather than the native one.
-            let r = ConfiguredDownloadClient::from_config(&config("slskd", settings));
-            assert!(
-                matches!(r, Err(DownloadClientFactoryError::UnsupportedKind { .. })),
-                "{:?}",
-                r.err()
-            );
-        }
-    }
-
-    #[test]
-    fn a_slskd_link_routes_to_the_native_client_below_a_torrent_client() {
-        let rel = cellarr_core::Release {
-            indexer_id: cellarr_core::IndexerId::new(),
-            title: "A - B [FLAC]".into(),
-            download_url: "slskd:abc".into(),
-            guid: None,
-            protocol: Protocol::Torrent,
-            size: None,
-            seeders: None,
-            indexer_flags: vec![],
-        };
-        let wire = release_sidecar_wire(&rel);
-        assert_eq!(wire.as_deref(), Some("SoulseekDownloadProtocol"));
-        let c = [
-            native(Protocol::Torrent),
-            plugin("SoulseekDownloadProtocol"),
-        ];
-        let r = ReleaseTraits {
-            protocol: Protocol::Torrent,
-            sidecar_wire: wire,
-        };
-        assert_eq!(choose_client(&c, &r), Some(1));
-        // And an ordinary torrent never goes to the Soulseek client.
-        assert_eq!(choose_client(&c, &rel_plain()), Some(0));
-    }
-
-    fn apple_client_row() -> serde_json::Value {
-        json!({"developerToken": "dev-placeholder", "musicUserToken": "user-placeholder",
-               "decryptorUrl": "http://decryptor:8080"})
-    }
-
-    #[test]
-    fn an_apple_row_with_its_fields_builds_the_native_client_under_any_plugin_kind() {
-        for kind in [
-            "applemusicarr",
-            "applemusicarrdownloadclient",
-            "AppleMusicarr",
-        ] {
-            let c =
-                ConfiguredDownloadClient::from_config(&config(kind, apple_client_row())).unwrap();
-            assert!(
-                matches!(c, ConfiguredDownloadClient::AppleMusic(_)),
-                "{kind}"
-            );
-            let t = c.traits(&config(kind, json!({})));
-            assert_eq!(
-                t.sidecar_wire.as_deref(),
-                Some("AppleMusicarrDownloadProtocol")
-            );
-        }
-    }
-
-    #[test]
-    fn an_apple_row_missing_a_field_or_asking_for_the_plugin_is_not_native() {
-        let mut no_decryptor = apple_client_row();
-        no_decryptor["decryptorUrl"] = json!("");
-        let mut no_user = apple_client_row();
-        no_user["musicUserToken"] = json!("");
-        let mut plugin = apple_client_row();
-        plugin["native"] = json!(false);
-        for settings in [json!({}), no_decryptor, no_user, plugin] {
-            // No sidecar in this process: unsupported means it took the plugin
-            // path rather than the native one.
-            let r = ConfiguredDownloadClient::from_config(&config(
-                "applemusicarrdownloadclient",
-                settings,
-            ));
-            assert!(
-                matches!(r, Err(DownloadClientFactoryError::UnsupportedKind { .. })),
-                "{:?}",
-                r.err()
-            );
-        }
-    }
-
-    #[test]
-    fn an_apple_link_routes_only_to_an_apple_client() {
-        let rel = cellarr_core::Release {
-            indexer_id: cellarr_core::IndexerId::new(),
-            title: "A - B [AAC] [256]".into(),
-            download_url: "applemusicarr://album/1?quality=aac256".into(),
-            guid: None,
-            protocol: Protocol::Torrent,
-            size: None,
-            seeders: None,
-            indexer_flags: vec![],
-        };
-        let wire = release_sidecar_wire(&rel);
-        assert_eq!(wire.as_deref(), Some("AppleMusicarrDownloadProtocol"));
-        let c = [
-            native(Protocol::Torrent),
-            plugin("AppleMusicarrDownloadProtocol"),
-        ];
-        let r = ReleaseTraits {
-            protocol: Protocol::Torrent,
-            sidecar_wire: wire,
-        };
-        assert_eq!(choose_client(&c, &r), Some(1));
-        assert_eq!(choose_client(&c, &rel_plain()), Some(0));
-    }
-
-    fn rel_plain() -> ReleaseTraits {
-        rel(Protocol::Torrent, None)
-    }
-
-    #[test]
-    fn a_plugin_protocol_release_goes_to_the_matching_sidecar_client() {
-        let c = [
-            native(Protocol::Torrent),
-            plugin("AppleMusicDownloadProtocol"),
-            plugin("SoulseekDownloadProtocol"),
-        ];
-        let r = rel(Protocol::Torrent, Some("SoulseekDownloadProtocol"));
-        assert_eq!(choose_client(&c, &r), Some(2));
-    }
-
-    #[test]
-    fn an_ordinary_release_never_goes_to_a_plugin_protocol_client() {
-        let c = [
-            plugin("SoulseekDownloadProtocol"),
-            native(Protocol::Torrent),
-        ];
-        assert_eq!(choose_client(&c, &rel(Protocol::Torrent, None)), Some(1));
-    }
-
-    #[test]
-    fn a_sidecar_only_release_with_unknown_protocol_takes_any_sidecar_client() {
-        let c = [
-            native(Protocol::Torrent),
-            plugin("SoulseekDownloadProtocol"),
-        ];
-        assert_eq!(
-            choose_client(&c, &rel(Protocol::Torrent, Some(""))),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn sidecar_torrent_client_takes_a_torrent_release_by_priority() {
-        let c = [plugin("torrent"), native(Protocol::Torrent)];
-        assert_eq!(
-            choose_client(&c, &rel(Protocol::Torrent, Some("torrent"))),
-            Some(0)
-        );
+        assert_eq!(choose_client(&c, &rel(Protocol::Usenet)), Some(1));
+        assert_eq!(choose_client(&c, &rel(Protocol::Torrent)), Some(0));
     }
 
     #[test]
     fn nothing_fitting_falls_back_to_the_top_priority_client() {
         let c = [native(Protocol::Torrent)];
-        assert_eq!(choose_client(&c, &rel(Protocol::Usenet, None)), Some(0));
-        assert_eq!(
-            choose_client(&c, &rel(Protocol::Torrent, Some("YoutubeDownloadProtocol"))),
-            Some(0)
-        );
-        assert_eq!(choose_client(&[], &rel(Protocol::Torrent, None)), None);
+        assert_eq!(choose_client(&c, &rel(Protocol::Usenet)), Some(0));
+        assert_eq!(choose_client(&[], &rel(Protocol::Torrent)), None);
     }
 
     #[test]

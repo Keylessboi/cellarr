@@ -38,7 +38,6 @@ async fn lidarr_db(dir: &std::path::Path) -> String {
         "INSERT INTO RemotePathMappings VALUES (1, 'qbit', '/downloads/', '/data/torrents/')",
         r#"INSERT INTO Indexers VALUES (1, 'Prowlarr TPB', 'Torznab', '{"baseUrl":"http://prowlarr/1","apiKey":"k","categories":[3000]}', 'TorznabSettings', 1, 1, 1, 25, '[]', 0)"#,
         r#"INSERT INTO DownloadClients VALUES (1, 1, 'qBittorrent', 'QBittorrent', '{"host":"qbit","port":8080,"musicCategory":"music"}', 'QBittorrentSettings', 1, 1, 1, '[]')"#,
-        r#"INSERT INTO DownloadClients VALUES (2, 1, 'Plugin client', 'PluginProvidedClient', '{"baseUrl":"http://slskd:5030","apiKey":"k"}', 'PluginProvidedClientSettings', 2, 1, 1, '[]')"#,
         // Profiles. Items reference qualities by bare id, as Lidarr stores them.
         r#"INSERT INTO QualityProfiles VALUES (1, 'Lossless', 1001, '[{"id":1001,"name":"Lossless","items":[{"quality":6,"items":[],"allowed":true},{"quality":21,"items":[],"allowed":true}],"allowed":true},{"quality":4,"items":[],"allowed":true},{"quality":1,"items":[],"allowed":false}]', 1, 0, 0, '[]')"#,
         r#"INSERT INTO QualityProfiles VALUES (4, 'Any', 4, '[{"quality":4,"items":[],"allowed":true}]', 0, 0, 0, '[]')"#,
@@ -298,7 +297,7 @@ async fn config_blocklist_and_mappings_come_across() {
         "/data/media/music"
     );
     assert_eq!(db.config().list_indexers().await.unwrap().len(), 1);
-    assert_eq!(db.config().list_download_clients().await.unwrap().len(), 2);
+    assert_eq!(db.config().list_download_clients().await.unwrap().len(), 1);
     assert_eq!(
         db.config().list_remote_path_mappings().await.unwrap()[0].local_path,
         "/data/torrents/"
@@ -377,7 +376,7 @@ async fn an_album_with_no_monitored_release_is_imported_unwanted() {
 }
 
 #[tokio::test]
-async fn download_clients_keep_their_own_category_and_plugin_implementations_carry_over() {
+async fn download_clients_keep_their_own_category() {
     let dir = tempfile::tempdir().unwrap();
     let src = lidarr_db(dir.path()).await;
     let db = dest(dir.path()).await;
@@ -389,11 +388,6 @@ async fn download_clients_keep_their_own_category_and_plugin_implementations_car
         qbit.category, "music",
         "the client's own category, not the app's name"
     );
-    // A plugin's client keeps its implementation, so the plugin sidecar (which
-    // offers the same implementation) serves it once it is running.
-    let plugin = clients.iter().find(|c| c.name == "Plugin client").unwrap();
-    assert_eq!(plugin.kind, "pluginprovidedclient");
-    assert_eq!(plugin.settings["baseUrl"], "http://slskd:5030");
 }
 
 #[tokio::test]
@@ -430,105 +424,4 @@ async fn a_root_folders_defaults_are_imported_with_the_profile_id_kept() {
     // Lidarr's quality profile 4 is still 4 in cellarr.
     let profile = d.quality_profile.expect("profile resolved");
     assert_eq!(db.music().profile_seq(profile).await.unwrap(), 4);
-}
-
-#[tokio::test]
-async fn tubifarry_slskd_rows_map_to_the_native_soulseek_kind() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = lidarr_db(dir.path()).await;
-    // Add the Tubifarry rows beside the fixture's, as Lidarr stores them.
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", src)).unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    for sql in [
-        r#"INSERT INTO DownloadClients VALUES (7, 1, 'Slskd', 'Slskd', '{"BaseUrl":"http://slskd.downloads:5030/","apiKey":"k","musicCategory":"music"}', 'SlskdSettings', 3, 1, 1, '[]')"#,
-        r#"INSERT INTO Indexers VALUES (7, 'Slskd', 'Slskd', '{"baseUrl":"http://slskd.downloads:5030","apiKey":"k"}', 'SlskdSettings', 0, 1, 1, 25, '[]', 0)"#,
-    ] {
-        sqlx::query(sql).execute(&pool).await.unwrap();
-    }
-    pool.close().await;
-    let db = dest(dir.path()).await;
-    import(&[&src], &db).await.unwrap();
-    let dc = db.config().list_download_clients().await.unwrap();
-    let dc = dc.iter().find(|c| c.name == "Slskd").unwrap();
-    assert_eq!(dc.kind, "slskd");
-    assert_eq!(dc.settings["baseUrl"], "http://slskd.downloads:5030");
-    assert_eq!(dc.settings["apiKey"], "k");
-    assert_eq!(dc.category, "music");
-    let ix = db.config().list_indexers().await.unwrap();
-    let ix = ix.iter().find(|c| c.name == "Slskd").unwrap();
-    assert_eq!(ix.kind, "slskd");
-    assert_eq!(ix.settings["baseUrl"], "http://slskd.downloads:5030");
-    assert!(!ix.enable_rss && ix.enable_interactive_search);
-}
-
-#[tokio::test]
-async fn applemusicarr_rows_keep_their_plugin_fields_for_the_native_kind() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = lidarr_db(dir.path()).await;
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", src)).unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    // The plugin's own settings JSON (camelCase), plus one row in PascalCase.
-    // The token values are placeholders, not credentials.
-    for sql in [
-        r#"INSERT INTO DownloadClients VALUES (8, 1, 'AppleMusicarr', 'AppleMusicarrDownloadClient', '{"downloadPath":"/data/torrents/apple","preferredQuality":1,"decryptorUrl":"http://applemusic-decryptor:8080/","decryptorTimeoutMinutes":180,"developerToken":"dev-placeholder","musicUserToken":"user-placeholder","storefront":"us","musicCategory":"music"}', 'AppleMusicarrDownloadClientSettings', 3, 1, 1, '[]')"#,
-        r#"INSERT INTO Indexers VALUES (8, 'AppleMusicarr', 'AppleMusicarrIndexer', '{"baseUrl":"https://api.music.apple.com/v1/","DeveloperToken":"dev-placeholder","Storefront":"gb","earlyReleaseLimit":14,"searchLimit":25}', 'AppleMusicarrIndexerSettings', 0, 0, 1, 25, '[]', 0)"#,
-    ] {
-        sqlx::query(sql).execute(&pool).await.unwrap();
-    }
-    pool.close().await;
-    let db = dest(dir.path()).await;
-    import(&[&src], &db).await.unwrap();
-    let dc = db.config().list_download_clients().await.unwrap();
-    let dc = dc.iter().find(|c| c.name == "AppleMusicarr").unwrap();
-    assert_eq!(dc.kind, "applemusicarrdownloadclient");
-    assert_eq!(
-        dc.settings["decryptorUrl"],
-        "http://applemusic-decryptor:8080"
-    );
-    assert_eq!(dc.settings["downloadPath"], "/data/torrents/apple");
-    assert_eq!(dc.category, "music");
-    let ix = db.config().list_indexers().await.unwrap();
-    let ix = ix.iter().find(|c| c.name == "AppleMusicarr").unwrap();
-    assert_eq!(ix.kind, "applemusicarrindexer");
-    assert_eq!(ix.settings["developerToken"], "dev-placeholder");
-    assert_eq!(ix.settings["storefront"], "gb");
-}
-
-#[tokio::test]
-async fn tubifarry_rows_with_their_real_class_names_map_to_the_native_soulseek_kind() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = lidarr_db(dir.path()).await;
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", src)).unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    for sql in [
-        r#"INSERT INTO DownloadClients VALUES (9, 1, 'Slskd2', 'SlskdClient', '{"BaseUrl":"http://slskd.downloads:5030/","ApiKey":"k","musicCategory":"music"}', 'SlskdClientSettings', 3, 1, 1, '[]')"#,
-        r#"INSERT INTO Indexers VALUES (9, 'Slskd', 'SlskdIndexer', '{"baseUrl":"http://slskd.downloads:5030/","apiKey":"k"}', 'SlskdIndexerSettings', 0, 1, 1, 25, '[]', 0)"#,
-    ] {
-        sqlx::query(sql).execute(&pool).await.unwrap();
-    }
-    pool.close().await;
-    let db = dest(dir.path()).await;
-    import(&[&src], &db).await.unwrap();
-    let dc = db.config().list_download_clients().await.unwrap();
-    let dc = dc.iter().find(|c| c.name == "Slskd2").unwrap();
-    assert_eq!(dc.kind, "slskdclient");
-    assert_eq!(dc.settings["baseUrl"], "http://slskd.downloads:5030");
-    assert_eq!(dc.settings["apiKey"], "k");
-    assert_eq!(dc.category, "music");
-    let ix = db.config().list_indexers().await.unwrap();
-    let ix = ix.iter().find(|c| c.name == "Slskd").unwrap();
-    assert_eq!(ix.kind, "slskdindexer");
-    assert_eq!(ix.settings["baseUrl"], "http://slskd.downloads:5030");
 }

@@ -13,7 +13,7 @@ Lidarr changes**.
 | **Ids are preserved** | Artists, albums, tracks, track files and quality-profile ids carry across a migration unchanged, so a cursor, a stored profile id or a script's config still means the same thing. |
 | **Files are untouched** | The importer recognizes your files where they are. Nothing is moved, renamed or re-tagged. |
 | **Lidarr can keep running** | The source database is opened read-only; the migration is repeatable into a fresh cellarr database. |
-| **Not covered** | Renaming/retagging existing files, metadata sidecar writers, music import lists, unmapped track files. Lidarr's native plugins (Tubifarry, etc.) run through an optional sidecar Lidarr ([20-plugins.md](20-plugins.md)); manual import of a download folder is served (`/manualimport`). The exact endpoint-level list is `crates/cellarr-api/tests/contracts/lidarr-gaps.json`. |
+| **Not covered** | Renaming/retagging existing files, metadata writers, music import lists, unmapped track files. Manual import of a download folder is served (`/manualimport`). The exact endpoint-level list is `crates/cellarr-api/tests/contracts/lidarr-gaps.json`. |
 
 ## Running it
 
@@ -60,8 +60,7 @@ each album's selected release, track files and their quality and media info, qua
 remote path mappings, the blocklist (matched by release name, so a dead release stays dead),
 every pressing of each album (with Lidarr's release ids, and a pinned pressing stays pinned),
 and the **history**, row for row with Lidarr's ids, event types, download ids and data.
-Download clients keep their real category (`musicCategory`), and plugin-provided clients are
-carried as sidecar clients ([20-plugins.md](20-plugins.md)).
+Download clients keep their real category (`musicCategory`).
 
 What is not: tags, import lists, notifications.
 
@@ -71,10 +70,8 @@ The migration is idempotent per database: to redo it, discard cellarr's database
 
 `CELLARR_SHADOW=true` runs cellarr as a read-only rehearsal beside a live Lidarr. It registers
 no scheduled jobs, so there is no RSS sync, search, download-client polling, import or rename.
-It also refuses every non-GET request with 403, on both listeners. A configured plugin sidecar
-is only read for its catalog: a shadow never mirrors indexers, clients or artists into it, and an
-indexer or client that needs it fails rather than writing there. Point nothing at it except
-`scripts/lidarr-shadow-diff`:
+It also refuses every non-GET request with 403, on both listeners, and takes no scheduled
+backups. Point nothing at it except `scripts/lidarr-shadow-diff`:
 
 ```sh
 scripts/lidarr-shadow-diff http://lidarr:8686 http://cellarr:8686 [--sample N] [--no-albums]

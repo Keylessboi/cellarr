@@ -1549,7 +1549,7 @@ impl<E: PipelineEnv> LivePipelineHandler<E> {
                 }
             };
             // A client can sit at 100% "downloading" with its files already on disk
-            // (a sidecar that finished but never staged the download). When it
+            // (finished but never reported as complete). When it
             // reports a content path and that path holds files, treat the download
             // as completed so it is imported rather than reaped as a stall.
             let status_poll = match status_poll {
@@ -2217,13 +2217,8 @@ fn pick_best_subtitle<'a>(
 /// Derive the sidecar path a subtitle is written to, beside the media file:
 /// `Movie (2019).mkv` → `Movie (2019).en.srt` (with `.forced`/`.hi` modifiers for
 /// the accessibility variants), the convention media players auto-detect.
-fn subtitle_sidecar_path(
-    media_path: &str,
-    lang: &str,
-    forced: bool,
-    hi: bool,
-    format: &str,
-) -> String {
+#[rustfmt::skip]
+fn subtitle_sidecar_path(media_path: &str, lang: &str, forced: bool, hi: bool, format: &str) -> String {
     let p = std::path::Path::new(media_path);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("subtitle");
     let mut name = format!("{stem}.{lang}");

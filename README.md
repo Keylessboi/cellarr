@@ -81,9 +81,6 @@ point at it unchanged. The path is staged and nothing is destructive until the l
 - **Cutover.** Stop Lidarr, re-sync from its stopped database, start cellarr live, repoint clients.
 - **Rollback.** Lidarr's database and files are never modified, so rolling back is pointing the
   service back at Lidarr.
-- **Downloads.** Soulseek (talking to slskd directly) and Apple Music (via a decryptor service) have
-  native download clients; other Lidarr plugins run through an optional sidecar, see
-  [`docs/20-plugins.md`](docs/20-plugins.md).
 
 Measured numbers, with caveats and what is not yet verified, are in
 [`docs/benchmarks.md`](docs/benchmarks.md).

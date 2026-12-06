@@ -335,87 +335,10 @@ struct Fixture {
     album_id: i64,
     stop: tokio::sync::oneshot::Sender<()>,
     serve: tokio::task::JoinHandle<anyhow::Result<()>>,
-    _sidecar: Option<LidarrProcess>,
-    sidecar_url: Option<String>,
     _tmp: tempfile::TempDir,
 }
 
 async fn fixture_for(album_tag: &str) -> Fixture {
-    fixture_with(album_tag, Mode::Builtin).await
-}
-
-/// Which implementations the daemon is configured with.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// cellarr's own Torznab and qBittorrent.
-    Builtin,
-    /// The example WASM plugins.
-    Wasm,
-    /// A real Lidarr as the native-plugin sidecar, using its Torznab and
-    /// qBittorrent implementations (exposed as `*ViaLidarr`).
-    Sidecar,
-}
-
-/// A real Lidarr process, killed when dropped.
-struct LidarrProcess(std::process::Child);
-
-impl Drop for LidarrProcess {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// Where the sidecar's console output goes: `$LIDARR_SIDECAR_LOG`, or nowhere.
-fn sidecar_log(suffix: &str) -> std::process::Stdio {
-    std::env::var("LIDARR_SIDECAR_LOG")
-        .ok()
-        .and_then(|p| std::fs::File::create(format!("{p}{suffix}")).ok())
-        .map_or_else(std::process::Stdio::null, std::process::Stdio::from)
-}
-
-const SIDECAR_KEY: &str = "sidecarkey0123456789abcdef012345";
-
-/// Start the Lidarr at `$LIDARR_SIDECAR_BIN` on a free port in `data`.
-async fn start_lidarr(bin: &Path, data: &Path) -> (String, LidarrProcess) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    std::fs::create_dir_all(data).unwrap();
-    std::fs::write(
-        data.join("config.xml"),
-        format!(
-            "<Config><Port>{port}</Port><BindAddress>127.0.0.1</BindAddress><ApiKey>{SIDECAR_KEY}</ApiKey>\
-             <AuthenticationMethod>External</AuthenticationMethod><AuthenticationRequired>DisabledForLocalAddresses</AuthenticationRequired>\
-             <LogLevel>info</LogLevel><UpdateMechanism>BuiltIn</UpdateMechanism></Config>"
-        ),
-    )
-    .unwrap();
-    let child = std::process::Command::new(bin.join("Lidarr"))
-        .args(["-nobrowser", &format!("-data={}", data.display())])
-        .current_dir(bin)
-        .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
-        .stdout(sidecar_log(""))
-        .stderr(sidecar_log(".err"))
-        .spawn()
-        .expect("Lidarr starts");
-    let url = format!("http://127.0.0.1:{port}");
-    let proc = LidarrProcess(child);
-    let http = reqwest::Client::new();
-    eventually("the sidecar Lidarr to answer", 120, || async {
-        http.get(format!("{url}/api/v1/system/status"))
-            .header("X-Api-Key", SIDECAR_KEY)
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-    })
-    .await;
-    (url, proc)
-}
-
-async fn fixture_with(album_tag: &str, mode: Mode) -> Fixture {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
@@ -435,28 +358,6 @@ async fn fixture_with(album_tag: &str, mode: Mode) -> Fixture {
     config.music.lidarr_metadata_url = Some(format!("{stub_url}/meta"));
     // MusicBrainz is the fallback; point it at the stub too so nothing leaves the box.
     config.music.musicbrainz_url = Some(format!("{stub_url}/mb"));
-    let mut sidecar = None;
-    let mut sidecar_url = None;
-    if mode == Mode::Sidecar {
-        let bin = PathBuf::from(std::env::var("LIDARR_SIDECAR_BIN").expect("LIDARR_SIDECAR_BIN"));
-        let (url, proc) = start_lidarr(&bin, &tmp.path().join("sidecar")).await;
-        sidecar = Some(proc);
-        sidecar_url = Some(url.clone());
-        config.plugins.dotnet_sidecar_url = Some(url);
-        config.plugins.dotnet_sidecar_key = Some(SIDECAR_KEY.into());
-        config.plugins.dotnet_sidecar_root = Some(tmp.path().join("sidecar-root"));
-        config.plugins.dotnet_sidecar_expose_builtins = true;
-    }
-    if mode == Mode::Wasm {
-        let dir = tmp.path().join("plugins");
-        std::fs::create_dir_all(&dir).unwrap();
-        let fixtures =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../cellarr-plugins/tests/fixtures");
-        for f in ["torznab.wasm", "qbit.wasm"] {
-            std::fs::copy(fixtures.join(f), dir.join(f)).unwrap();
-        }
-        config.plugins.dir = Some(dir);
-    }
     let daemon = Daemon::boot(&config).await.expect("daemon boots");
     let addr = daemon.addr();
     let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -480,20 +381,6 @@ async fn fixture_with(album_tag: &str, mode: Mode) -> Fixture {
     })
     .await;
 
-    if mode == Mode::Sidecar {
-        eventually(
-            "the sidecar's implementations to be discovered",
-            90,
-            || async {
-                api.get("/plugin").await.as_array().is_some_and(|a| {
-                    a.iter().any(|p| p["name"] == "TorznabViaLidarr")
-                        && a.iter().any(|p| p["name"] == "QBittorrentViaLidarr")
-                })
-            },
-        )
-        .await;
-    }
-
     // --- configure, in Lidarr's field names -------------------------------------
     let root = api
         .post_ok(
@@ -513,11 +400,7 @@ async fn fixture_with(album_tag: &str, mode: Mode) -> Fixture {
         "/downloadclient",
         json!({
             "name": "qbit",
-            "implementation": match mode {
-                Mode::Builtin => "QBittorrent",
-                Mode::Wasm => "QBittorrentPlugin",
-                Mode::Sidecar => "QBittorrentViaLidarr",
-            },
+            "implementation": "QBittorrent",
             "configContract": "QBittorrentSettings",
             "protocol": "torrent", "enable": true, "priority": 1, "tags": [],
             "fields": [
@@ -533,11 +416,7 @@ async fn fixture_with(album_tag: &str, mode: Mode) -> Fixture {
         "/indexer",
         json!({
             "name": "stub-torznab",
-            "implementation": match mode {
-                Mode::Builtin => "Torznab",
-                Mode::Wasm => "TorznabPlugin",
-                Mode::Sidecar => "TorznabViaLidarr",
-            },
+            "implementation": "Torznab",
             "configContract": "TorznabSettings",
             "enableRss": true, "enableAutomaticSearch": true, "enableInteractiveSearch": true,
             "priority": 25, "protocol": "torrent", "tags": [],
@@ -596,10 +475,7 @@ async fn fixture_with(album_tag: &str, mode: Mode) -> Fixture {
     // A grab is finished by the download check (Lidarr runs it every minute); ask
     // for it now rather than wait out the clock, once the grab has happened.
     assert!(
-        within(if mode == Mode::Sidecar { 240 } else { 30 }, || async {
-            !stub.added.lock().unwrap().is_empty()
-        })
-        .await,
+        within(30, || async { !stub.added.lock().unwrap().is_empty() }).await,
         "the grab reached the download client"
     );
     api.post_ok("/command", json!({"name": "CheckForFinishedDownload"}))
@@ -611,8 +487,6 @@ async fn fixture_with(album_tag: &str, mode: Mode) -> Fixture {
         album_id,
         stop,
         serve,
-        _sidecar: sidecar,
-        sidecar_url,
         _tmp: tmp,
     }
 }
@@ -766,153 +640,18 @@ async fn a_download_tagged_as_another_album_is_never_filed_into_the_library() {
 }
 
 #[tokio::test]
-async fn the_same_flow_works_with_a_plugin_indexer_and_a_plugin_download_client() {
+async fn a_complete_album_is_imported_into_the_library() {
     let Fixture {
         api,
-        stub,
         library,
         album_id,
         stop,
         serve,
         _tmp,
         ..
-    } = fixture_with("Kid A", Mode::Wasm).await;
-
-    // The plugins are listed, and offered in the schemas beside the built-ins.
-    let plugins = api.get("/plugin").await;
-    let names: Vec<&str> = plugins
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|p| p["name"].as_str())
-        .collect();
-    assert!(
-        names.contains(&"TorznabPlugin") && names.contains(&"QBittorrentPlugin"),
-        "{names:?}"
-    );
-    let schema = api.get("/indexer/schema").await;
-    assert!(schema
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["implementation"] == "TorznabPlugin"));
-    let clients = api.get("/downloadclient").await;
-    assert_eq!(clients[0]["implementation"], "QBittorrentPlugin");
+    } = fixture_for(FULL_KID_A).await;
 
     let imported = within(60, || async {
-        let files = api.get(&format!("/trackfile?albumId={album_id}")).await;
-        files.as_array().is_some_and(|f| f.len() == 3)
-    })
-    .await;
-    if !imported {
-        // Copied out first: a std mutex guard must not live across the await.
-        let searches = stub.searches.lock().unwrap().clone();
-        let adds = stub.added.lock().unwrap().clone();
-        panic!(
-            "not imported. searches: {searches:?} adds: {adds:?} queue: {}",
-            api.get("/queue?page=1&pageSize=50").await
-        );
-    }
-    assert_eq!(
-        stub.added.lock().unwrap().len(),
-        1,
-        "the plugin client made the grab"
-    );
-    assert!(stub.added.lock().unwrap()[0].contains("category=lidarr"));
-    assert_eq!(
-        walk(&library)
-            .iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "flac"))
-            .count(),
-        3
-    );
-
-    stop.send(()).unwrap();
-    serve.await.unwrap().expect("clean shutdown");
-}
-
-#[tokio::test]
-async fn the_same_flow_works_through_a_real_lidarr_sidecar() {
-    if std::env::var("LIDARR_SIDECAR_BIN").is_err() {
-        eprintln!("skipped: set LIDARR_SIDECAR_BIN to a Lidarr install to run the sidecar test");
-        return;
-    }
-    let Fixture {
-        api,
-        stub,
-        library,
-        album_id,
-        stop,
-        serve,
-        // Bound, not `..`: an unbound field is dropped here, which would stop
-        // the sidecar and delete the temp dir mid-test.
-        _sidecar,
-        _tmp,
-        ..
-    } = fixture_with("Kid A", Mode::Sidecar).await;
-
-    // The search went through the sidecar's Torznab to the stub, and the grab
-    // through the sidecar's qBittorrent.
-    let imported = within(120, || async {
-        let _ = api
-            .send(
-                reqwest::Method::POST,
-                "/command",
-                &json!({"name": "CheckForFinishedDownload"}),
-            )
-            .await;
-        let files = api.get(&format!("/trackfile?albumId={album_id}")).await;
-        files.as_array().is_some_and(|f| f.len() == 3)
-    })
-    .await;
-    if !imported {
-        let sidecar_queue = match &_sidecar {
-            Some(_) => std::env::var("LIDARR_SIDECAR_URL_SEEN").unwrap_or_default(),
-            None => String::new(),
-        };
-        let adds = stub.added.lock().unwrap().clone();
-        panic!(
-            "not imported. adds: {adds:?}\ncellarr queue: {}\n{sidecar_queue}",
-            api.get("/queue?page=1&pageSize=50").await
-        );
-    }
-    assert!(
-        !stub.searches.lock().unwrap().is_empty(),
-        "the sidecar searched the indexer"
-    );
-    assert_eq!(
-        walk(&library)
-            .iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "flac"))
-            .count(),
-        3
-    );
-
-    stop.send(()).unwrap();
-    serve.await.unwrap().expect("clean shutdown");
-}
-
-#[tokio::test]
-async fn a_complete_album_is_staged_by_the_sidecar_and_imported_from_there() {
-    if std::env::var("LIDARR_SIDECAR_BIN").is_err() {
-        eprintln!("skipped: set LIDARR_SIDECAR_BIN to a Lidarr install to run the sidecar test");
-        return;
-    }
-    let Fixture {
-        api,
-        library,
-        album_id,
-        stop,
-        serve,
-        _sidecar,
-        sidecar_url,
-        _tmp,
-        ..
-    } = fixture_with(FULL_KID_A, Mode::Sidecar).await;
-    let sidecar_url = sidecar_url.unwrap();
-    let http = reqwest::Client::new();
-
-    let imported = within(240, || async {
         let _ = api
             .send(
                 reqwest::Method::POST,
@@ -924,26 +663,7 @@ async fn a_complete_album_is_staged_by_the_sidecar_and_imported_from_there() {
         files.as_array().is_some_and(|f| !f.is_empty())
     })
     .await;
-    let history: Value = http
-        .get(format!("{sidecar_url}/api/v1/history?page=1&pageSize=100"))
-        .header("X-Api-Key", SIDECAR_KEY)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let events: Vec<String> = history["records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|r| r["eventType"].as_str().map(str::to_string))
-        .collect();
-    assert!(imported, "not imported; sidecar history: {events:?}");
-    assert!(
-        events.iter().any(|e| e == "downloadImported"),
-        "the sidecar staged the download: {events:?}"
-    );
+    assert!(imported, "not imported");
     let in_library: Vec<PathBuf> = walk(&library)
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "flac"))
@@ -1413,16 +1133,6 @@ async fn every_field_the_production_clients_read_has_the_type_they_parse() {
     ] {
         check(&mut p, "command", &cmd, f, k, req);
     }
-    let sniper = api
-        .post_ok("/command", json!({"name": "SearchSniper"}))
-        .await;
-    assert!(
-        sniper["message"]
-            .as_str()
-            .is_some_and(|m| m.starts_with("Collected ")),
-        "SearchSniper reports like Tubifarry's: {sniper}"
-    );
-
     // Octo: health checks.
     for h in api.get("/health").await.as_array().unwrap() {
         check(&mut p, "health", h, "source", Str, true);
@@ -1490,29 +1200,6 @@ async fn a_shadow_daemon_reads_but_never_writes_or_acts() {
     };
     config.api.port = 0;
     config.shadow = true;
-    // A plugin sidecar that records every request it gets, with its root folder
-    // outside the data dir: a shadow may read it, never write to it or there.
-    let sidecar_calls: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-    let sidecar_root = tmp.path().join("sidecar-root");
-    #[cfg(feature = "plugins")]
-    {
-        let calls = Arc::clone(&sidecar_calls);
-        let app = Router::new().fallback(move |req: axum::extract::Request| {
-            let calls = Arc::clone(&calls);
-            async move {
-                calls
-                    .lock()
-                    .unwrap()
-                    .push((req.method().to_string(), req.uri().path().to_string()));
-                json_body("[]".into())
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        config.plugins.dotnet_sidecar_url =
-            Some(format!("http://{}", listener.local_addr().unwrap()));
-        config.plugins.dotnet_sidecar_root = Some(sidecar_root.clone());
-        tokio::spawn(async move { axum::serve(listener, app).await });
-    }
     let daemon = Daemon::boot(&config).await.expect("daemon boots");
     let addr = daemon.addr();
     let state = daemon.state().clone();
@@ -1572,31 +1259,6 @@ async fn a_shadow_daemon_reads_but_never_writes_or_acts() {
     assert!(
         state.backup.is_none(),
         "a shadow takes no scheduled backups (the daily VACUUM OOMKilled the pod)"
-    );
-    #[cfg(feature = "plugins")]
-    {
-        // Discovery still reads the sidecar's catalog.
-        assert!(
-            within(20, || async { !sidecar_calls.lock().unwrap().is_empty() }).await,
-            "the sidecar's catalog is read"
-        );
-        // The sidecar test installs the bridge process-wide; only check when
-        // it is not running beside this one.
-        if std::env::var("LIDARR_SIDECAR_BIN").is_err() {
-            assert!(
-                cellarr_plugins::sidecar::global().is_none(),
-                "no search or grab may go through the sidecar in shadow mode"
-            );
-        }
-    }
-    let calls = sidecar_calls.lock().unwrap().clone();
-    assert!(
-        calls.iter().all(|(m, _)| m == "GET"),
-        "the sidecar only ever sees reads: {calls:?}"
-    );
-    assert!(
-        !sidecar_root.exists(),
-        "nothing is created outside the data dir"
     );
 
     stop.send(()).unwrap();

@@ -268,7 +268,7 @@ async fn an_album_is_searched_grabbed_and_imported_onto_its_tracks() {
 }
 
 #[tokio::test]
-async fn an_album_import_removes_the_staged_copy_and_writes_no_nfo() {
+async fn an_album_import_writes_no_nfo() {
     let Shelf { db, album } = shelf().await;
     let staging = tempfile::tempdir().unwrap();
     let dl = staging.path().join("Radiohead - OK Computer (1997) [FLAC]");
@@ -282,7 +282,6 @@ async fn an_album_import_removes_the_staged_copy_and_writes_no_nfo() {
         2,
         "Paranoid Android",
     );
-    cellarr_jobs::set_staging_roots(vec![staging.path().to_path_buf()]);
 
     let library = tempfile::tempdir().unwrap();
     let mut cfg = config(library.path().to_path_buf());
@@ -305,10 +304,6 @@ async fn an_album_import_removes_the_staged_copy_and_writes_no_nfo() {
         !base.join("movie.nfo").exists(),
         "no movie.nfo in an album folder"
     );
-    assert!(!dl.join("01 - Airbag.flac").exists(), "staged copy removed");
-    assert!(!dl.join("02 - Paranoid Android.flac").exists());
-    assert!(staging.path().exists(), "the staging root itself stays");
-    cellarr_jobs::set_staging_roots(Vec::new());
 }
 
 #[tokio::test]
