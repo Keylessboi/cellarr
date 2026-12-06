@@ -48,8 +48,9 @@ pub(crate) async fn read_indexers(
     kind: SourceKind,
 ) -> Result<Vec<IndexerConfig>> {
     let rows = sqlx::query(
-        "SELECT Id, Name, Implementation, Settings, Protocol, Priority, EnableRss
-         FROM Indexers ORDER BY Id ASC",
+        // `*`, not a column list: Radarr/Sonarr store `Protocol`, Lidarr derives it
+        // from the implementation and has no such column.
+        "SELECT * FROM Indexers ORDER BY Id ASC",
     )
     .fetch_all(pool)
     .await?;
@@ -105,12 +106,9 @@ pub(crate) async fn read_download_clients(
     pool: &SqlitePool,
     kind: SourceKind,
 ) -> Result<Vec<DownloadClientConfig>> {
-    let rows = sqlx::query(
-        "SELECT Id, Name, Implementation, Settings, Protocol, Priority, Enable
-         FROM DownloadClients ORDER BY Id ASC",
-    )
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query("SELECT * FROM DownloadClients ORDER BY Id ASC")
+        .fetch_all(pool)
+        .await?;
     Ok(rows
         .iter()
         .map(|row| {
@@ -126,9 +124,12 @@ pub(crate) async fn read_download_clients(
                 protocol: protocol_of(row),
                 enabled,
                 priority: priority as i32,
-                // The app names its download category per-app; default to the
-                // source app name so cellarr keeps touching only its own grabs.
-                category: kind.app_name().to_string(),
+                // The category the source app tagged its downloads with. It is
+                // what the client's per-category save path, and any tooling
+                // around the client (cleanup jobs keyed on it), depend on, so it
+                // carries over unchanged; only a client that set none falls back
+                // to the app's name.
+                category: category_of(&settings).unwrap_or_else(|| kind.app_name().to_string()),
                 // Legacy per-client Tags are not remapped here; default to
                 // untagged (global), preserving prior behaviour.
                 // TODO(deferred): remap the source `Tags` column to migrated
@@ -151,10 +152,46 @@ fn protocol_of(row: &sqlx::sqlite::SqliteRow) -> Protocol {
             _ => Protocol::Usenet,
         };
     }
-    match row.try_get::<i64, _>("Protocol").ok() {
-        Some(1) => Protocol::Torrent,
-        _ => Protocol::Usenet,
+    if let Ok(n) = row.try_get::<i64, _>("Protocol") {
+        return if n == 1 {
+            Protocol::Torrent
+        } else {
+            Protocol::Usenet
+        };
     }
+    // No `Protocol` column (Lidarr): it follows from what the entry is.
+    protocol_of_implementation(&opt_text(row, "Implementation").unwrap_or_default())
+}
+
+/// The protocol an indexer or download-client implementation speaks. The
+/// usenet ones are the short, well-known list; everything else (Torznab, every
+/// torrent client, torrent blackhole) is a torrent.
+fn protocol_of_implementation(implementation: &str) -> Protocol {
+    const USENET: &[&str] = &[
+        "newznab",
+        "sabnzbd",
+        "nzbget",
+        "nzbvortex",
+        "usenetblackhole",
+        "pneumatic",
+        "usenetdownloadstation",
+    ];
+    if USENET.contains(&implementation.to_ascii_lowercase().as_str()) {
+        Protocol::Usenet
+    } else {
+        Protocol::Torrent
+    }
+}
+
+/// The download category a client's settings name (`musicCategory` in Lidarr,
+/// `tvCategory` in Sonarr, `movieCategory` in Radarr, or a plain `category`).
+fn category_of(settings: &serde_json::Value) -> Option<String> {
+    ["musicCategory", "tvCategory", "movieCategory", "category"]
+        .iter()
+        .find_map(|k| settings.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
 }
 
 /// Parse the source `Settings` JSON blob, defaulting to an empty object.

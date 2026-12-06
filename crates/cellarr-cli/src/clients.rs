@@ -17,7 +17,7 @@
 //! change here. Each adapter routes its I/O through the real `reqwest` transport.
 
 use async_trait::async_trait;
-use cellarr_core::{DownloadClient, DownloadClientConfig, DownloadStatus, GrabRequest};
+use cellarr_core::{DownloadClient, DownloadClientConfig, DownloadStatus, GrabRequest, Protocol};
 use cellarr_download::{
     BlackholeClient, BlackholeSettings, DelugeClient, DelugeSettings, DownloadError, NzbgetClient,
     NzbgetSettings, QbittorrentClient, QbittorrentSettings, RtorrentClient, RtorrentSettings,
@@ -66,9 +66,109 @@ pub enum ConfiguredDownloadClient {
     Nzbget(NzbgetClient),
     /// Blackhole / watch-folder (universal).
     Blackhole(BlackholeClient),
+    /// Several eligible clients, in priority order; each release is handed to
+    /// the one that fits it (see [`choose_client`]).
+    Routed(Box<RoutedClients>),
+    /// Stands in when every eligible client failed to build (an unsupported or
+    /// misconfigured kind). Jobs that never grab (a library rescan) still run;
+    /// anything that does call it gets the build error back.
+    Unavailable(String),
+}
+
+/// What decides whether a client can take a given release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientTraits {
+    /// The protocol the client is configured for.
+    pub protocol: Protocol,
+}
+
+/// What decides which client a release goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseTraits {
+    /// The release's protocol as cellarr models it.
+    pub protocol: Protocol,
+}
+
+/// Pick the client for one release from `clients`, given in priority order: the
+/// first client whose protocol matches the release's. When nothing fits, the
+/// highest-priority client is the fallback, so a single-client setup behaves as
+/// before. `None` only for an empty list.
+#[must_use]
+pub fn choose_client(clients: &[ClientTraits], release: &ReleaseTraits) -> Option<usize> {
+    clients
+        .iter()
+        .position(|c| c.protocol == release.protocol)
+        .or(if clients.is_empty() { None } else { Some(0) })
+}
+
+/// Clients tried per release by [`choose_client`]; `status`/`remove` ask them in
+/// priority order, skipping those that do not know the download.
+pub struct RoutedClients {
+    clients: Vec<(ClientTraits, ConfiguredDownloadClient)>,
+}
+
+impl RoutedClients {
+    fn pick(&self, release: &cellarr_core::Release) -> &ConfiguredDownloadClient {
+        let traits: Vec<ClientTraits> = self.clients.iter().map(|(t, _)| t.clone()).collect();
+        let want = ReleaseTraits {
+            protocol: release.protocol,
+        };
+        let i = choose_client(&traits, &want).unwrap_or(0);
+        &self.clients[i].1
+    }
 }
 
 impl ConfiguredDownloadClient {
+    /// Build every config (given in priority order) and route per release. A
+    /// config that cannot be built is skipped with a warning while another can;
+    /// when none can, the first build error is returned. One usable client is
+    /// returned bare.
+    ///
+    /// # Errors
+    /// The first build error when no config builds.
+    pub fn routed(configs: &[DownloadClientConfig]) -> Result<Self, DownloadClientFactoryError> {
+        let mut built = Vec::new();
+        let mut first_err = None;
+        for c in configs {
+            match Self::from_config(c) {
+                Ok(client) => built.push((client.traits(c), client)),
+                Err(e) => {
+                    tracing::warn!(client = %c.name, error = %e, "skipping download client that cannot be built");
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        match built.len() {
+            0 => Err(
+                first_err.unwrap_or(DownloadClientFactoryError::UnsupportedKind {
+                    kind: "none".to_string(),
+                }),
+            ),
+            1 => Ok(built.remove(0).1),
+            _ => Ok(Self::Routed(Box::new(RoutedClients { clients: built }))),
+        }
+    }
+
+    /// Like [`routed`](Self::routed), but when no config builds, return a
+    /// [`Unavailable`](Self::Unavailable) stand-in (after a warning) instead of an
+    /// error, for jobs that never grab.
+    #[must_use]
+    pub fn routed_or_unavailable(configs: &[DownloadClientConfig]) -> Self {
+        match Self::routed(configs) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "no download client could be built; continuing without one");
+                Self::Unavailable(e.to_string())
+            }
+        }
+    }
+
+    fn traits(&self, config: &DownloadClientConfig) -> ClientTraits {
+        ClientTraits {
+            protocol: config.protocol,
+        }
+    }
+
     /// Build the adapter for one [`DownloadClientConfig`], reading its open-ended
     /// `settings` JSON (the shape the API shim persists) into the kind's typed
     /// settings struct.
@@ -88,7 +188,7 @@ impl ConfiguredDownloadClient {
         match kind.as_str() {
             "qbittorrent" | "qbit" => {
                 let settings: QbittorrentSettings =
-                    parse_settings(config).map_err(&misconfigured)?;
+                    parse_settings(&with_qbittorrent_url(config)).map_err(&misconfigured)?;
                 Ok(Self::Qbittorrent(QbittorrentClient::new(
                     name, settings, category,
                 )))
@@ -139,6 +239,44 @@ impl ConfiguredDownloadClient {
 
 /// Deserialize a client's open-ended `settings` JSON into its typed struct,
 /// rendering a readable reason on failure.
+/// The settings of a qBittorrent client with `base_url` filled in.
+///
+/// The *arr apps (Lidarr included) describe a qBittorrent client as
+/// `host`/`port`/`useSsl`/`urlBase`, and that is how a config written through the
+/// compatible API is stored. The adapter wants one URL; derive it here so the stored
+/// form stays exactly what the app's own client would read back.
+fn with_qbittorrent_url(config: &DownloadClientConfig) -> DownloadClientConfig {
+    let mut config = config.clone();
+    if let Some(o) = config.settings.as_object_mut() {
+        if !o.contains_key("base_url") {
+            if let Some(host) = o
+                .get("host")
+                .and_then(|v| v.as_str())
+                .filter(|h| !h.is_empty())
+            {
+                let scheme = if o.get("useSsl").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "https"
+                } else {
+                    "http"
+                };
+                let port = o.get("port").and_then(|v| v.as_u64()).unwrap_or(8080);
+                let base = o
+                    .get("urlBase")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .trim_matches('/');
+                let url = if base.is_empty() {
+                    format!("{scheme}://{host}:{port}")
+                } else {
+                    format!("{scheme}://{host}:{port}/{base}")
+                };
+                o.insert("base_url".into(), serde_json::Value::String(url));
+            }
+        }
+    }
+    config
+}
+
 fn parse_settings<T: serde::de::DeserializeOwned>(
     config: &DownloadClientConfig,
 ) -> Result<T, String> {
@@ -159,6 +297,8 @@ impl DownloadClient for ConfiguredDownloadClient {
             Self::Sabnzbd(c) => <SabnzbdClient as DownloadClient>::name(c),
             Self::Nzbget(c) => <NzbgetClient as DownloadClient>::name(c),
             Self::Blackhole(c) => <BlackholeClient as DownloadClient>::name(c),
+            Self::Routed(r) => r.clients[0].1.name(),
+            Self::Unavailable(_) => "unavailable",
         }
     }
 
@@ -175,6 +315,8 @@ impl DownloadClient for ConfiguredDownloadClient {
             Self::Sabnzbd(c) => DownloadClient::add(c, grab).await,
             Self::Nzbget(c) => DownloadClient::add(c, grab).await,
             Self::Blackhole(c) => DownloadClient::add(c, grab).await,
+            Self::Routed(r) => Box::pin(DownloadClient::add(r.pick(&grab.release), grab)).await,
+            Self::Unavailable(why) => Err(DownloadError::Config(why.clone())),
         }
     }
 
@@ -187,6 +329,17 @@ impl DownloadClient for ConfiguredDownloadClient {
             Self::Sabnzbd(c) => DownloadClient::status(c, download_id).await,
             Self::Nzbget(c) => DownloadClient::status(c, download_id).await,
             Self::Blackhole(c) => DownloadClient::status(c, download_id).await,
+            Self::Routed(r) => {
+                let mut missing = None;
+                for (_, c) in &r.clients {
+                    match Box::pin(DownloadClient::status(c, download_id)).await {
+                        Err(DownloadError::NotFound(id)) => missing = Some(id),
+                        other => return other,
+                    }
+                }
+                Err(DownloadError::NotFound(missing.unwrap_or_default()))
+            }
+            Self::Unavailable(why) => Err(DownloadError::Config(why.clone())),
         }
     }
 
@@ -199,6 +352,17 @@ impl DownloadClient for ConfiguredDownloadClient {
             Self::Sabnzbd(c) => DownloadClient::remove(c, download_id, delete_data).await,
             Self::Nzbget(c) => DownloadClient::remove(c, download_id, delete_data).await,
             Self::Blackhole(c) => DownloadClient::remove(c, download_id, delete_data).await,
+            Self::Routed(r) => {
+                let mut missing = None;
+                for (_, c) in &r.clients {
+                    match Box::pin(DownloadClient::remove(c, download_id, delete_data)).await {
+                        Err(DownloadError::NotFound(id)) => missing = Some(id),
+                        other => return other,
+                    }
+                }
+                Err(DownloadError::NotFound(missing.unwrap_or_default()))
+            }
+            Self::Unavailable(why) => Err(DownloadError::Config(why.clone())),
         }
     }
 }
@@ -338,6 +502,25 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn only_unbuildable_clients_give_an_unavailable_stand_in() {
+        let bad = config("nonsense-kind", json!({}));
+        let c = ConfiguredDownloadClient::routed_or_unavailable(&[bad]);
+        assert!(matches!(c, ConfiguredDownloadClient::Unavailable(_)));
+        assert!(DownloadClient::status(&c, "x").await.is_err());
+    }
+
+    #[test]
+    fn an_unbuildable_client_is_skipped_beside_a_good_one() {
+        let bad = config("nonsense-kind", json!({}));
+        let good = config(
+            "blackhole",
+            json!({"watch_folder": "/tmp/w", "completed_folder": "/tmp/c"}),
+        );
+        let c = ConfiguredDownloadClient::routed_or_unavailable(&[bad, good]);
+        assert!(!matches!(c, ConfiguredDownloadClient::Unavailable(_)));
+    }
+
     #[test]
     fn malformed_settings_are_misconfigured() {
         // qbittorrent settings require base_url/username/password.
@@ -346,5 +529,49 @@ mod tests {
             ConfiguredDownloadClient::from_config(&c),
             Err(DownloadClientFactoryError::Misconfigured { .. })
         ));
+    }
+
+    fn native(p: Protocol) -> ClientTraits {
+        ClientTraits { protocol: p }
+    }
+    fn rel(p: Protocol) -> ReleaseTraits {
+        ReleaseTraits { protocol: p }
+    }
+
+    #[test]
+    fn a_usenet_release_skips_a_higher_priority_torrent_client() {
+        let c = [native(Protocol::Torrent), native(Protocol::Usenet)];
+        assert_eq!(choose_client(&c, &rel(Protocol::Usenet)), Some(1));
+        assert_eq!(choose_client(&c, &rel(Protocol::Torrent)), Some(0));
+    }
+
+    #[test]
+    fn nothing_fitting_falls_back_to_the_top_priority_client() {
+        let c = [native(Protocol::Torrent)];
+        assert_eq!(choose_client(&c, &rel(Protocol::Usenet)), Some(0));
+        assert_eq!(choose_client(&[], &rel(Protocol::Torrent)), None);
+    }
+
+    #[test]
+    fn routed_builds_all_skips_unbuildable_and_returns_one_bare() {
+        let ok = |p: Protocol, name: &str| {
+            let mut c = config(
+                "blackhole",
+                json!({"watch_folder": "/tmp/w", "completed_folder": "/tmp/c"}),
+            );
+            c.protocol = p;
+            c.name = name.to_string();
+            c
+        };
+        let bad = config("nonsense-kind", json!({}));
+        let one = ConfiguredDownloadClient::routed(&[bad.clone(), ok(Protocol::Torrent, "a")]);
+        assert!(matches!(one, Ok(ConfiguredDownloadClient::Blackhole(_))));
+        let two = ConfiguredDownloadClient::routed(&[
+            ok(Protocol::Torrent, "a"),
+            ok(Protocol::Usenet, "b"),
+        ])
+        .unwrap();
+        assert!(matches!(two, ConfiguredDownloadClient::Routed(_)));
+        assert!(ConfiguredDownloadClient::routed(&[bad]).is_err());
     }
 }

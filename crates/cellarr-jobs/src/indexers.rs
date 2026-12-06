@@ -462,9 +462,10 @@ impl Indexer for DbIndexerSet {
     }
 
     async fn latest(&self) -> Result<Vec<Release>, Self::Error> {
-        self.fan_out(Capability::Rss, |adapter| async move {
-            adapter.latest().await
-        })
+        self.fan_out(
+            Capability::Rss,
+            |adapter| async move { adapter.latest().await },
+        )
         .await
     }
 
@@ -909,7 +910,7 @@ search:
 #[cfg(test)]
 mod deferred_resolve_routing_tests {
     use super::*;
-    use cellarr_core::{DEFERRED_LINK, IndexerId, Protocol};
+    use cellarr_core::{IndexerId, Protocol, DEFERRED_LINK};
 
     fn deferred_release(indexer_id: IndexerId) -> Release {
         Release {
@@ -963,5 +964,4 @@ mod deferred_resolve_routing_tests {
             .expect("a resolved release needs no indexer");
         assert_eq!(out.download_url, ready.download_url);
     }
-
 }
