@@ -234,77 +234,6 @@ fn ids(body: &Value, key: &str) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-/// How many albums one Search Sniper run searches (`CELLARR_SEARCH_SNIPER_COUNT`).
-fn sniper_count() -> usize {
-    std::env::var("CELLARR_SEARCH_SNIPER_COUNT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|n: &usize| *n > 0)
-        .unwrap_or(5)
-}
-
-/// Albums Search Sniper picked recently, so consecutive runs spread out.
-static SNIPED: std::sync::Mutex<Vec<(cellarr_core::ContentId, std::time::Instant)>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// `SearchSniper` (a Tubifarry command, which installs often schedule by hand):
-/// search a few randomly chosen wanted albums. Done natively, because it acts
-/// on the library, and the library is cellarr's.
-async fn search_sniper(state: &AppState) -> ApiResult<(Vec<String>, String)> {
-    let today = time::OffsetDateTime::now_utc().date().to_string();
-    let music = state.db.music();
-    let (_, wanted) = music
-        .missing_albums(&today, cellarr_db::AlbumSort::Id, true, 0, 1_000_000)
-        .await?;
-    let day = std::time::Duration::from_secs(24 * 3600);
-    let recent: Vec<cellarr_core::ContentId> = {
-        let mut g = SNIPED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.retain(|(_, at)| at.elapsed() < day);
-        g.iter().map(|(c, _)| *c).collect()
-    };
-    let mut eligible: Vec<_> = wanted
-        .into_iter()
-        .filter(|a| !recent.contains(&a.content_id))
-        .collect();
-    let collected = eligible.len();
-    // A small xorshift from the clock is plenty for picking a few albums.
-    let mut seed = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as u64 | 1;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let take = sniper_count().min(eligible.len());
-    for i in 0..take {
-        let j = i + (next() as usize) % (eligible.len() - i);
-        eligible.swap(i, j);
-    }
-    let mut jobs = Vec::new();
-    for album in eligible.into_iter().take(take) {
-        jobs.push(
-            queue_job(
-                state,
-                JobKind::ManualSearch {
-                    content_id: album.content_id.to_string(),
-                },
-            )
-            .await?,
-        );
-        SNIPED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((album.content_id, std::time::Instant::now()));
-    }
-    let message = format!(
-        "Collected {collected} eligible album(s). Queued {} album(s) for search",
-        jobs.len()
-    );
-    Ok((jobs, message))
-}
-
 /// Turn a command into the jobs that carry it out. `Ok(None)` is a command that
 /// is recognized but has nothing to do.
 async fn jobs_for(state: &AppState, name: &str, body: &Value) -> ApiResult<Option<Vec<String>>> {
@@ -431,37 +360,6 @@ async fn jobs_for(state: &AppState, name: &str, body: &Value) -> ApiResult<Optio
             );
             Ok(None)
         }
-        // Native Lidarr plugins live in the sidecar; installing one is its job.
-        "installplugin" | "uninstallplugin" => {
-            let sidecar = cellarr_plugins::sidecar::global().ok_or_else(|| {
-                ApiError::BadRequest(
-                    "native Lidarr plugins need the plugin sidecar (plugins.dotnet_sidecar_url)"
-                        .into(),
-                )
-            })?;
-            let url = body
-                .get("githubUrl")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ApiError::BadRequest("githubUrl is required".into()))?;
-            if lower == "installplugin" {
-                let outcome = sidecar
-                    .install(url)
-                    .await
-                    .map_err(|e| ApiError::Command(e.to_string()))?;
-                if outcome == cellarr_plugins::sidecar::InstallOutcome::RestartRequired {
-                    return Err(ApiError::Command(
-                        "installed, but the sidecar does not list the plugin yet: a sidecar restart is required"
-                            .into(),
-                    ));
-                }
-            } else {
-                sidecar
-                    .forward_command(&json!({ "name": "UninstallPlugin", "githubUrl": url }))
-                    .await
-                    .map_err(|e| ApiError::Command(e.to_string()))?;
-            }
-            Ok(None)
-        }
         _ => Err(ApiError::BadRequest(format!("unknown command: {name}"))),
     }
 }
@@ -556,7 +454,7 @@ pub(crate) async fn create(
         .filter(|n| !n.is_empty())
         .ok_or_else(|| ApiError::BadRequest("a command needs a name".into()))?
         .to_string();
-    let mut body = body;
+    let body = body;
     let mut manual: Option<(String, Vec<MusicImportFile>)> = None;
     let mut disk_scan: Option<(String, Artist)> = None;
     let jobs = if name.eq_ignore_ascii_case("manualimport") {
@@ -564,12 +462,6 @@ pub(crate) async fn create(
         set_task(&task, TaskState::Running);
         let jobs = vec![format!("task:{task}")];
         manual = Some((task, files));
-        jobs
-    } else if name.eq_ignore_ascii_case("searchsniper") {
-        let (jobs, message) = search_sniper(state).await?;
-        if let Some(o) = body.as_object_mut() {
-            o.insert("completionMessage".into(), json!(message));
-        }
         jobs
     } else {
         let mut jobs = jobs_for(state, &name, &body).await?.unwrap_or_default();

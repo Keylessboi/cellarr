@@ -20,9 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Published under whoever owns the repository, so a fork's manual build lands
-  # in its own registry namespace (GHCR names are lowercase).
-  IMAGE: ghcr.io/${{ github.repository_owner }}/cellarr
+  IMAGE: ghcr.io/poiley/cellarr
 
 jobs:
   # Detect whether this push actually touched code/build inputs. Manifest- or
@@ -200,7 +198,7 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest
             type=sha,format=long
       - name: Build + push
         uses: docker/build-push-action@v6
@@ -271,7 +269,7 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=postgres,enable={{is_default_branch}}
+            type=raw,value=postgres
             type=sha,format=long,suffix=-postgres
       - name: Build + push
         uses: docker/build-push-action@v6

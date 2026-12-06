@@ -49,8 +49,7 @@ pub use job::{
 };
 pub use notify::{ProviderNotifier, WebhookNotifier, WEBHOOK_KIND, WEBHOOK_URL_FIELD};
 pub use runner::{
-    set_staging_roots, ManualImportCandidate, ManualImportRequest, ManualImportResult,
-    ManualImportSuggestion, PipelineRunner, ReleaseCandidate, RescanReport, RunOutcome,
-    RunnerConfig,
+    ManualImportCandidate, ManualImportRequest, ManualImportResult, ManualImportSuggestion,
+    PipelineRunner, ReleaseCandidate, RescanReport, RunOutcome, RunnerConfig,
 };
 pub use scheduler::{ConcurrencyCaps, CronError, JobHandler, JobResult, Scheduler};

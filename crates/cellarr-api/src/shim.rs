@@ -2602,26 +2602,10 @@ pub(crate) fn v3_indexer(ix: &cellarr_core::IndexerConfig) -> Value {
         "Newznab".to_string()
     } else if ix.kind.eq_ignore_ascii_case("cardigann") {
         "Cardigann".to_string()
-    } else if let Some(p) = cellarr_plugins::catalog::find(&ix.kind)
-        .filter(|e| e.kind == cellarr_plugins::catalog::EntryKind::Indexer)
-    {
-        p.name
-    } else if cellarr_download::slskd::is_slskd_kind(&ix.kind) {
-        cellarr_download::slskd::implementation_name(&ix.kind).to_string()
-    } else if cellarr_download::applemusic::is_apple_kind(&ix.kind) {
-        apple_implementation(&ix.kind)
     } else {
         "Torznab".to_string()
     };
-    // A native Soulseek / Apple Music indexer reports its plugin's own protocol,
-    // as the Lidarr plugin row it replaces does, not torrent.
-    let protocol = if cellarr_download::slskd::is_slskd_kind(&ix.kind) {
-        cellarr_download::slskd::SOULSEEK_PROTOCOL
-    } else if cellarr_download::applemusic::is_apple_kind(&ix.kind) {
-        cellarr_download::applemusic::APPLE_PROTOCOL
-    } else {
-        protocol_str(ix.protocol)
-    };
+    let protocol = protocol_str(ix.protocol);
     json!({
         "id": ix_numeric_id(ix.id),
         "name": ix.name,
@@ -2836,17 +2820,9 @@ pub(crate) fn indexer_from_body(
             }
         }
     }
-    let plugin = body
-        .implementation
-        .as_deref()
-        .and_then(cellarr_plugins::catalog::find)
-        .filter(|e| e.kind == cellarr_plugins::catalog::EntryKind::Indexer);
-    let kind = match (body.implementation.as_deref(), &plugin) {
-        (_, Some(p)) => p.name.to_ascii_lowercase(),
-        (Some(i), _) if i.eq_ignore_ascii_case("newznab") => "newznab".to_string(),
-        (Some(i), _) if i.eq_ignore_ascii_case("cardigann") => "cardigann".to_string(),
-        (Some(i), _) if cellarr_download::slskd::is_slskd_kind(i) => i.to_ascii_lowercase(),
-        (Some(i), _) if cellarr_download::applemusic::is_apple_kind(i) => i.to_ascii_lowercase(),
+    let kind = match body.implementation.as_deref() {
+        Some(i) if i.eq_ignore_ascii_case("newznab") => "newznab".to_string(),
+        Some(i) if i.eq_ignore_ascii_case("cardigann") => "cardigann".to_string(),
         _ => "torznab".to_string(),
     };
     let protocol = match body.protocol.as_deref() {
@@ -3013,7 +2989,7 @@ pub(crate) async fn delete_indexer(
 /// v3 `indexer/test` — Prowlarr posts the indexer body to validate it. cellarr
 /// accepts a well-formed body (the shim does no live connectivity check), which
 /// is the success contract Prowlarr needs to proceed with the push.
-pub(crate) async fn test_indexer_generic(Json(body): Json<IndexerBody>) -> ApiResult<Json<Value>> {
+pub(crate) async fn test_indexer(Json(body): Json<IndexerBody>) -> ApiResult<Json<Value>> {
     use cellarr_core::Indexer as _;
 
     let field_str = |name: &str| {
@@ -3102,16 +3078,6 @@ pub(crate) async fn test_indexer_generic(Json(body): Json<IndexerBody>) -> ApiRe
         };
     }
 
-    // A plugin implementation (sidecar or WASM) has no host/baseUrl in Lidarr's own
-    // schema: its settings are plugin-specific, so there is nothing generic to check.
-    if let Some(i) = body.implementation.as_deref() {
-        if cellarr_plugins::catalog::find(i)
-            .is_some_and(|e| e.kind == cellarr_plugins::catalog::EntryKind::Indexer)
-        {
-            return Ok(Json(json!({ "isValid": true, "validationFailures": [] })));
-        }
-    }
-
     // Torznab/Newznab: a baseUrl must be present (the shim does no live check here).
     let has_base_url = body
         .fields
@@ -3121,109 +3087,6 @@ pub(crate) async fn test_indexer_generic(Json(body): Json<IndexerBody>) -> ApiRe
         return Err(ApiError::BadRequest("indexer baseUrl is required".into()));
     }
     Ok(Json(json!({ "isValid": true, "validationFailures": [] })))
-}
-
-/// A Lidarr-style validation failure answer: HTTP 400 with
-/// `[{propertyName, errorMessage, severity}]`, as real Lidarr answers a failed Test.
-fn validation_failure(property: &str, message: &str) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-    (
-        axum::http::StatusCode::BAD_REQUEST,
-        Json(json!([{
-            "propertyName": property,
-            "errorMessage": message,
-            "severity": "error",
-        }])),
-    )
-        .into_response()
-}
-
-/// Which v3 field a "cannot use these settings" reason is about.
-fn property_of_reason(reason: &str) -> &'static str {
-    for p in [
-        "apiKey",
-        "baseUrl",
-        "developerToken",
-        "musicUserToken",
-        "decryptorUrl",
-        "storefront",
-    ] {
-        if reason.contains(p) {
-            return p;
-        }
-    }
-    "implementation"
-}
-
-/// The real Test for a native Soulseek or Apple Music row: build it from the
-/// body's settings and make one cheap, short-timeout call. `None` for any other
-/// kind (the caller keeps today's behaviour). Messages never carry a secret.
-async fn native_test(
-    kind: &str,
-    settings: &Value,
-    is_client: bool,
-) -> Option<axum::response::Response> {
-    use axum::response::IntoResponse as _;
-    let ok = || Json(json!({ "isValid": true, "validationFailures": [] })).into_response();
-    let fail = |f: cellarr_download::CheckFailure| validation_failure(f.property, &f.message);
-    if cellarr_download::slskd::is_slskd_kind(kind) {
-        return Some(match cellarr_download::SlskdSettings::from_json(settings) {
-            Err(why) => validation_failure(property_of_reason(&why), &why),
-            Ok(s) => match cellarr_download::slskd::check_connection_live(s).await {
-                Ok(()) => ok(),
-                Err(f) => fail(f),
-            },
-        });
-    }
-    if cellarr_download::applemusic::is_apple_kind(kind) {
-        let parsed = if is_client {
-            cellarr_download::AppleMusicSettings::from_json_client(settings)
-        } else {
-            cellarr_download::AppleMusicSettings::from_json_indexer(settings)
-        };
-        return Some(match parsed {
-            Err(why) => validation_failure(property_of_reason(&why), &why),
-            Ok(s) => {
-                let r = if is_client {
-                    cellarr_download::applemusic::check_client_live(s).await
-                } else {
-                    cellarr_download::applemusic::check_indexer_live(s).await
-                };
-                match r {
-                    Ok(()) => ok(),
-                    Err(f) => fail(f),
-                }
-            }
-        });
-    }
-    None
-}
-
-/// v3 `indexer/test`: a native Soulseek or Apple Music row is really tested
-/// (a bad key, URL or token fails); everything else is the generic check.
-pub(crate) async fn test_indexer(
-    Json(body): Json<IndexerBody>,
-) -> ApiResult<axum::response::Response> {
-    use axum::response::IntoResponse as _;
-    let cfg = indexer_from_body(&body, cellarr_core::IndexerId::new());
-    if let Some(r) = native_test(&cfg.kind, &cfg.settings, false).await {
-        return Ok(r);
-    }
-    Ok(test_indexer_generic(Json(body)).await?.into_response())
-}
-
-/// v3 `downloadclient/test`: as [`test_indexer`], for a native client row.
-pub(crate) async fn test_download_client(
-    Json(body): Json<DownloadClientBody>,
-) -> ApiResult<axum::response::Response> {
-    use axum::response::IntoResponse as _;
-    let cfg = download_client_from_body(&body, cellarr_core::DownloadClientId::new());
-    if let Some(r) = native_test(&cfg.kind, &cfg.settings, true).await {
-        return Ok(r);
-    }
-    Ok(test_download_client_generic(Json(body))
-        .await?
-        .into_response())
 }
 
 /// A v3 indexer-test failure result carrying a human-readable message (the shape
@@ -3244,7 +3107,6 @@ pub(crate) fn v3_download_client(dc: &cellarr_core::DownloadClientConfig) -> Val
         .as_object()
         .map(|o| {
             o.iter()
-                .filter(|(k, _)| k.as_str() != PLUGIN_PROTOCOL_KEY)
                 .enumerate()
                 .map(|(i, (k, v))| json!({ "order": i, "name": k, "value": v }))
                 .collect()
@@ -3259,7 +3121,7 @@ pub(crate) fn v3_download_client(dc: &cellarr_core::DownloadClientConfig) -> Val
         "implementation": dc_implementation(&dc.kind, dc.protocol),
         "implementationName": dc_implementation(&dc.kind, dc.protocol),
         "configContract": format!("{}Settings", dc_implementation(&dc.kind, dc.protocol)),
-        "protocol": dc_protocol(dc),
+        "protocol": protocol_str(dc.protocol),
         "priority": dc.priority,
         "enable": dc.enabled,
         "fields": fields,
@@ -3267,49 +3129,10 @@ pub(crate) fn v3_download_client(dc: &cellarr_core::DownloadClientConfig) -> Val
     })
 }
 
-/// Where a plugin download client's own protocol name is kept in `settings`.
-const PLUGIN_PROTOCOL_KEY: &str = "__protocol";
-
-/// The v3 `protocol` of a download client: the plugin's own when it has one
-/// (kept from the push, else the catalog's), else torrent/usenet.
-pub(crate) fn dc_protocol(dc: &cellarr_core::DownloadClientConfig) -> String {
-    if let Some(p) = dc.settings.get(PLUGIN_PROTOCOL_KEY).and_then(Value::as_str) {
-        return p.to_string();
-    }
-    if let Some(e) = cellarr_plugins::catalog::find(&dc.kind)
-        .filter(|e| e.kind == cellarr_plugins::catalog::EntryKind::DownloadClient)
-    {
-        return e.protocol;
-    }
-    if cellarr_download::slskd::is_slskd_kind(&dc.kind) {
-        return cellarr_download::slskd::SOULSEEK_PROTOCOL.to_string();
-    }
-    if cellarr_download::applemusic::is_apple_kind(&dc.kind) {
-        return cellarr_download::applemusic::APPLE_PROTOCOL.to_string();
-    }
-    protocol_str(dc.protocol).to_string()
-}
-
-/// The v3 `implementation` of an Apple Music row: the plugin's own class name
-/// when the kind carries it (a migrated row), else `AppleMusicarr`.
-fn apple_implementation(kind: &str) -> String {
-    match kind.to_ascii_lowercase().as_str() {
-        "applemusicarrindexer" => "AppleMusicarrIndexer",
-        "applemusicarrdownloadclient" => "AppleMusicarrDownloadClient",
-        _ => "AppleMusicarr",
-    }
-    .to_string()
-}
-
 /// The v3 `implementation` string for a cellarr download-client kind. The
 /// blackhole splits by protocol into the two implementations the ecosystem knows
 /// (`TorrentBlackhole` / `UsenetBlackhole`); other kinds map by name.
-pub(crate) fn dc_implementation(kind: &str, protocol: cellarr_core::Protocol) -> String {
-    if let Some(p) = cellarr_plugins::catalog::find(kind)
-        .filter(|e| e.kind == cellarr_plugins::catalog::EntryKind::DownloadClient)
-    {
-        return p.name;
-    }
+pub(crate) fn dc_implementation(kind: &str, protocol: cellarr_core::Protocol) -> &'static str {
     match kind {
         "blackhole" | "torrentblackhole" | "usenetblackhole" => match protocol {
             cellarr_core::Protocol::Torrent => "TorrentBlackhole",
@@ -3321,15 +3144,8 @@ pub(crate) fn dc_implementation(kind: &str, protocol: cellarr_core::Protocol) ->
         "rtorrent" => "RTorrent",
         "sabnzbd" => "Sabnzbd",
         "nzbget" => "Nzbget",
-        k if cellarr_download::slskd::is_slskd_kind(k) => {
-            return cellarr_download::slskd::implementation_name(k).to_string();
-        }
-        k if cellarr_download::applemusic::is_apple_kind(k) => {
-            return apple_implementation(k);
-        }
         _ => "Blackhole",
     }
-    .to_string()
 }
 
 pub(crate) async fn list_download_clients(
@@ -3496,13 +3312,6 @@ pub(crate) fn download_client_from_body(
         Some(p) if p.eq_ignore_ascii_case("usenet") => cellarr_core::Protocol::Usenet,
         _ => cellarr_core::Protocol::Torrent,
     };
-    // A plugin client's own protocol (`SoulseekDownloadProtocol`) does not fit
-    // torrent/usenet; keep it beside the settings so it survives the round trip.
-    if let Some(p) = body.protocol.as_deref().filter(|p| {
-        !p.is_empty() && !p.eq_ignore_ascii_case("torrent") && !p.eq_ignore_ascii_case("usenet")
-    }) {
-        settings.insert(PLUGIN_PROTOCOL_KEY.to_string(), json!(p));
-    }
     // Normalize the implementation into a cellarr kind. The two blackhole
     // implementations collapse to one kind ("blackhole"); the protocol carries
     // the torrent/usenet distinction.
@@ -3602,17 +3411,9 @@ pub(crate) async fn delete_download_client(
 /// v3 `downloadclient/test` — accepts a well-formed body. The blackhole only
 /// needs a watch folder; we validate that one field is present, matching the
 /// success contract the apps expect before saving.
-pub(crate) async fn test_download_client_generic(
+pub(crate) async fn test_download_client(
     Json(body): Json<DownloadClientBody>,
 ) -> ApiResult<Json<Value>> {
-    // Plugin implementations carry plugin-specific fields, not a watchFolder/host.
-    if let Some(i) = body.implementation.as_deref() {
-        if cellarr_plugins::catalog::find(i)
-            .is_some_and(|e| e.kind == cellarr_plugins::catalog::EntryKind::DownloadClient)
-        {
-            return Ok(Json(json!({ "isValid": true, "validationFailures": [] })));
-        }
-    }
     let has_watch = body
         .fields
         .iter()
@@ -8635,107 +8436,5 @@ mod history_projection {
             grab_id: GrabId::new(),
         };
         assert_eq!(history_event_type(&imported), "imported");
-    }
-}
-
-#[cfg(test)]
-mod plugin_client_protocol_tests {
-    use super::*;
-
-    #[test]
-    fn a_plugin_clients_own_protocol_survives_the_round_trip() {
-        let body: DownloadClientBody = serde_json::from_value(json!({
-            "name": "slskd", "implementation": "Slskd",
-            "protocol": "SoulseekDownloadProtocol", "enable": true,
-            "fields": [{"name": "baseUrl", "value": "http://s"}],
-        }))
-        .unwrap();
-        let dc = download_client_from_body(&body, cellarr_core::DownloadClientId::new());
-        let v = v3_download_client(&dc);
-        assert_eq!(v["protocol"], json!("SoulseekDownloadProtocol"));
-        assert!(v["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f["name"] != json!("__protocol")));
-        // Native Soulseek (no plugin loaded): kind slskd, its own protocol.
-        let body: DownloadClientBody = serde_json::from_value(json!({
-            "name": "s", "implementation": "Slskd", "protocol": "SoulseekDownloadProtocol",
-            "enable": true,
-            "fields": [{"name": "baseUrl", "value": "http://s"}, {"name": "apiKey", "value": "k"}],
-        }))
-        .unwrap();
-        let dc = download_client_from_body(&body, cellarr_core::DownloadClientId::new());
-        assert_eq!(dc.kind, "slskd");
-        let v = v3_download_client(&dc);
-        assert_eq!(v["implementation"], json!("Slskd"));
-        assert_eq!(v["protocol"], json!("SoulseekDownloadProtocol"));
-        // Native Apple Music (no plugin loaded): its own kind and protocol.
-        let body: DownloadClientBody = serde_json::from_value(json!({
-            "name": "a", "implementation": "AppleMusicarr",
-            "protocol": "AppleMusicarrDownloadProtocol", "enable": true,
-            "fields": [{"name": "developerToken", "value": "t"},
-                       {"name": "decryptorUrl", "value": "http://d"}],
-        }))
-        .unwrap();
-        let dc = download_client_from_body(&body, cellarr_core::DownloadClientId::new());
-        assert_eq!(dc.kind, "applemusicarr");
-        let v = v3_download_client(&dc);
-        assert_eq!(v["implementation"], json!("AppleMusicarr"));
-        assert_eq!(v["protocol"], json!("AppleMusicarrDownloadProtocol"));
-        // A migrated row keeps the plugin's class name on the face.
-        let mut migrated = dc.clone();
-        migrated.kind = "applemusicarrdownloadclient".into();
-        assert_eq!(
-            v3_download_client(&migrated)["implementation"],
-            json!("AppleMusicarrDownloadClient")
-        );
-        // Migrated Tubifarry/AppleMusicarr rows keep the production implementation
-        // strings and plugin protocols on the face, indexers included.
-        let row = |kind: &str| cellarr_core::DownloadClientConfig {
-            kind: kind.into(),
-            settings: json!({}),
-            ..dc.clone()
-        };
-        let v = v3_download_client(&row("slskdclient"));
-        assert_eq!(v["implementation"], json!("SlskdClient"));
-        assert_eq!(v["protocol"], json!("SoulseekDownloadProtocol"));
-        let ix = |kind: &str| cellarr_core::IndexerConfig {
-            id: cellarr_core::IndexerId::new(),
-            name: "i".into(),
-            kind: kind.into(),
-            protocol: cellarr_core::Protocol::Torrent,
-            enabled: true,
-            enable_rss: false,
-            enable_automatic_search: true,
-            enable_interactive_search: true,
-            priority: 25,
-            criteria: Default::default(),
-            tags: vec![],
-            settings: json!({}),
-        };
-        let v = v3_indexer(&ix("slskdindexer"));
-        assert_eq!(v["implementation"], json!("SlskdIndexer"));
-        assert_eq!(v["protocol"], json!("SoulseekDownloadProtocol"));
-        let v = v3_indexer(&ix("applemusicarrindexer"));
-        assert_eq!(v["implementation"], json!("AppleMusicarrIndexer"));
-        assert_eq!(v["protocol"], json!("AppleMusicarrDownloadProtocol"));
-        assert_eq!(v3_indexer(&ix("torznab"))["protocol"], json!("torrent"));
-        // Pushing the same implementation back keeps the kind.
-        let body: IndexerBody = serde_json::from_value(
-            json!({"name": "i", "implementation": "SlskdIndexer", "fields": []}),
-        )
-        .unwrap();
-        assert_eq!(
-            indexer_from_body(&body, cellarr_core::IndexerId::new()).kind,
-            "slskdindexer"
-        );
-        // A plain client keeps torrent/usenet.
-        let body: DownloadClientBody = serde_json::from_value(json!({
-            "name": "q", "implementation": "QBittorrent", "protocol": "torrent", "enable": true,
-        }))
-        .unwrap();
-        let dc = download_client_from_body(&body, cellarr_core::DownloadClientId::new());
-        assert_eq!(v3_download_client(&dc)["protocol"], json!("torrent"));
     }
 }

@@ -218,54 +218,6 @@ impl Daemon {
             "subtitle provider initialized"
         );
 
-        // Plugins: load the WASM ones from the plugin directory and publish what
-        // loaded, so the *arr faces list them beside the built-in implementations.
-        #[cfg(feature = "plugins")]
-        {
-            let dir = config
-                .plugins
-                .dir
-                .clone()
-                .unwrap_or_else(|| config.data_dir.join("plugins"));
-            let (loaded, failed) = cellarr_plugins::registry::load_and_install(&dir);
-            info!(dir = %dir.display(), loaded, failed = failed.len(), "plugins loaded");
-
-            // Native Lidarr plugins, through an opt-in Lidarr sidecar.
-            if let Some(url) = config.plugins.dotnet_sidecar_url.clone() {
-                let root = config
-                    .plugins
-                    .dotnet_sidecar_root
-                    .clone()
-                    .unwrap_or_else(|| config.data_dir.join("sidecar-root"));
-                cellarr_jobs::set_staging_roots(vec![root.clone()]);
-                let sidecar = std::sync::Arc::new(cellarr_plugins::sidecar::Sidecar::new(
-                    cellarr_plugins::sidecar::SidecarConfig {
-                        url,
-                        api_key: config
-                            .plugins
-                            .dotnet_sidecar_key
-                            .clone()
-                            .unwrap_or_default(),
-                        root_folder: root.to_string_lossy().to_string(),
-                        expose_builtins: config.plugins.dotnet_sidecar_expose_builtins,
-                    },
-                ));
-                // Discovery only reads the sidecar's schemas. Searching or
-                // grabbing through it writes to it (its settings, a root folder,
-                // mirrored indexers and artists), and its root folder may live
-                // outside the data dir, so a shadow reads the catalog and
-                // leaves the bridge uninstalled: an indexer or client that
-                // needs the sidecar fails instead of touching it.
-                if config.shadow {
-                    info!("shadow mode: plugin sidecar read for its catalog only");
-                } else {
-                    let _ = std::fs::create_dir_all(&root);
-                    cellarr_plugins::sidecar::install(Some(std::sync::Arc::clone(&sidecar)));
-                }
-                cellarr_plugins::sidecar::spawn_discovery(sidecar);
-            }
-        }
-
         // The MusicBrainz-backed music catalogue, shared by the pipeline handler
         // (background refresh/track fill) and the Lidarr face (add/lookup). One
         // instance, so MusicBrainz's one-request-a-second limit is honoured across
